@@ -20,6 +20,7 @@ import re
 import string
 import tempfile
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -404,8 +405,12 @@ def load_state() -> dict:
         return {}
 
 
+_save_lock = threading.Lock()
+
+
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), "utf-8")
+    with _save_lock:  # пишут основной цикл и поток бота
+        STATE_FILE.write_text(json.dumps(dict(state), ensure_ascii=False, indent=1), "utf-8")
 
 
 # ───────────────────────── История и сводки ─────────────────────────
@@ -825,8 +830,11 @@ def check_once(state: dict, threshold: float) -> dict:
     try:
         for ev in events:
             tg_send(event_text(ev, now))
-        state.clear()
-        state.update(new_state)  # продвигаем состояние только если уведомления ушли
+        # продвигаем состояние только если уведомления ушли; без clear(), чтобы поток бота
+        # не увидел на миг пустое состояние
+        for k in [k for k in state if k not in new_state]:
+            state.pop(k, None)
+        state.update(new_state)
         record_events(state, events, now)
     except Exception as e:
         print(f"Не удалось отправить уведомление, повторим при следующей проверке: {e}")
@@ -865,6 +873,9 @@ def cmd_check(test: bool, loop_minutes: float, interval: float) -> int:
 
     deadline = time.time() + loop_minutes * 60
     setup_bot(state)
+    # Кнопки бота слушаем в отдельном потоке, чтобы медленный или недоступный Xiaomi не мешал отвечать
+    bot = threading.Thread(target=poll_commands, args=(state, deadline), daemon=True)
+    bot.start()
     while True:
         started = time.time()
         check_once(state, threshold)
@@ -873,9 +884,10 @@ def cmd_check(test: bool, loop_minutes: float, interval: float) -> int:
         save_state(state)
         heartbeat()
         if started + interval > deadline:
+            bot.join(timeout=70)  # дать боту сохранить последний offset
+            save_state(state)
             return 0
-        # вместо паузы слушаем кнопки бота — ответ приходит сразу
-        poll_commands(state, until=started + interval)
+        time.sleep(max(0.0, started + interval - time.time()))
 
 
 def cmd_login() -> int:
