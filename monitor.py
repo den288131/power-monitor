@@ -30,7 +30,25 @@ import requests
 REGIONS = ["de", "ru", "cn", "us", "sg", "in", "tw", "i2"]
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 HTTP_TIMEOUT = 20
-ERROR_ALERT_RUNS = 3          # сколько подряд неудачных проверок до предупреждения в Telegram
+ERROR_ALERT_RUNS = 10         # сколько подряд неудачных проверок (≈ минут) до предупреждения в Telegram
+API_ATTEMPTS = 3              # попыток запроса к Xiaomi при сетевом сбое
+
+
+SECRET_ENV = ("TELEGRAM_BOT_TOKEN", "XIAOMI_PASSWORD", "XIAOMI_SSECURITY", "XIAOMI_SERVICE_TOKEN", "HEALTHCHECK_URL")
+
+
+def scrub(text: str) -> str:
+    """Убирает из текста ошибки секреты и URL с параметрами — он уходит в Telegram и в публичные логи."""
+    from urllib.parse import quote
+    text = re.sub(r"(https?://[^\s/'\"]+)[^\s'\"]*", r"\1/…", str(text))
+    text = re.sub(r"\b(ssecurity|signature|_nonce|data|rc4_hash__|serviceToken)=[^&\s'\"]+", r"\1=…", text)
+    for name in SECRET_ENV:
+        v = os.environ.get(name, "")
+        if len(v) >= 6:
+            for form in {v, quote(v, safe=""), v.rstrip("=")}:
+                if len(form) >= 6:
+                    text = text.replace(form, "***")
+    return text
 PASSWORD_RETRY_MIN = 60       # не чаще раза в час пробовать вход по паролю, если он уже не удался
 
 
@@ -233,19 +251,31 @@ class XiaomiCloud:
         fields["ssecurity"] = self.ssecurity
         fields["_nonce"] = nonce
 
-        r = self.http.post(f"https://{host}/app{path}", params=fields, timeout=HTTP_TIMEOUT, headers={
-            "Accept-Encoding": "identity",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
-            "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
-        }, cookies={
-            "userId": self.user_id, "serviceToken": self.service_token, "yetAnotherServiceToken": self.service_token,
-            "locale": "en_GB", "timezone": "GMT+02:00", "is_daylight": "1", "dst_offset": "3600000",
-            "channel": "MI_APP_STORE",
-        })
+        # Сетевые сбои повторяем; в тексте ошибок никогда нет URL — в его параметрах секреты (ssecurity)
+        for attempt in range(1, API_ATTEMPTS + 1):
+            try:
+                r = self.http.post(f"https://{host}/app{path}", params=fields, timeout=(10, HTTP_TIMEOUT), headers={
+                    "Accept-Encoding": "identity",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
+                    "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
+                }, cookies={
+                    "userId": self.user_id, "serviceToken": self.service_token, "yetAnotherServiceToken": self.service_token,
+                    "locale": "en_GB", "timezone": "GMT+02:00", "is_daylight": "1", "dst_offset": "3600000",
+                    "channel": "MI_APP_STORE",
+                })
+                if r.status_code < 500:
+                    break
+                err = f"сервер {host} ответил HTTP {r.status_code}"
+            except requests.RequestException as e:
+                err = f"нет связи с {host} ({type(e).__name__})"
+            if attempt == API_ATTEMPTS:
+                raise RuntimeError(err) from None
+            time.sleep(3 * attempt)
         if r.status_code in (401, 403):
             raise AuthError(f"сессия Xiaomi недействительна (HTTP {r.status_code})")
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"сервер {host} ответил HTTP {r.status_code}")
         try:
             data = json.loads(rc4(key, base64.b64decode(r.text), 1024))
         except Exception:
@@ -771,12 +801,12 @@ def check_once(state: dict, threshold: float) -> dict:
     try:
         dev = fetch_device(state, now)
     except AuthError as e:
-        print(f"Ошибка авторизации: {e}")
-        report_problem(state, "auth", f"Ошибка входа в Xiaomi: {e}")
+        print(scrub(f"Ошибка авторизации: {e}"))
+        report_problem(state, "auth", scrub(f"Ошибка входа в Xiaomi: {e}"))
         return {}
     except Exception as e:
-        print(f"Ошибка проверки: {type(e).__name__}: {e}")
-        report_problem(state, "error", f"{type(e).__name__}: {e}")
+        print(scrub(f"Ошибка проверки: {type(e).__name__}: {e}"))
+        report_problem(state, "error", scrub(f"{type(e).__name__}: {e}"))
         return {}
 
     online = bool(dev.get("isOnline"))
@@ -823,7 +853,7 @@ def cmd_check(test: bool, loop_minutes: float, interval: float) -> int:
         try:
             dev = fetch_device(state, time.time())
         except Exception as e:
-            tg_send(f"🔧 Тест: ошибка проверки — {type(e).__name__}: {e}")
+            tg_send(scrub(f"🔧 Тест: ошибка проверки — {type(e).__name__}: {e}"))
             return 1
         online = bool(dev.get("isOnline"))
         tg_send(f"🔧 Тест мониторинга\n«{dev.get('name')}»: {'онлайн — свет есть' if online else 'офлайн'}\n"
